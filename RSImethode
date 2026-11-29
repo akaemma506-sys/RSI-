@@ -1,0 +1,456 @@
+//+------------------------------------------------------------------+
+//|                    RSI_TREND_EXPERT.mq5                          |
+//|                    Expert Advisor RSI + MA200                   |
+//+------------------------------------------------------------------+
+
+#property strict
+#property version "1.00"
+
+#include <Trade/Trade.mqh>
+
+CTrade trade;
+
+//==================== PARAMETRES ====================
+
+input group "=== RSI ==="
+input int    RSIPeriod       = 14;
+input double RSIEntry        = 30.0;
+input double RSIExit         = 50.0;
+input double RSISell         = 70.0;
+
+input group "=== TENDANCE ==="
+input int MAPeriod           = 200;
+
+input group "=== STOP LOSS ==="
+input int LookbackLow        = 10;
+
+input group "=== GESTION DU RISQUE ==="
+input double RiskPercent     = 1.0;
+
+input group "=== MODE DE TRADING ==="
+input bool ModeNaif          = false;
+
+input group "=== EXECUTION ==="
+input ulong MagicNumber      = 291126;
+input int SlippagePoints     = 10;
+
+//==================== VARIABLES ====================
+
+int rsiHandle;
+int maHandle;
+
+datetime lastBarTime = 0;
+
+//+------------------------------------------------------------------+
+//| INITIALISATION                                                   |
+//+------------------------------------------------------------------+
+
+int OnInit()
+{
+   trade.SetExpertMagicNumber(MagicNumber);
+   trade.SetDeviationInPoints(SlippagePoints);
+
+   rsiHandle = iRSI(
+      _Symbol,
+      PERIOD_CURRENT,
+      RSIPeriod,
+      PRICE_CLOSE
+   );
+
+   maHandle = iMA(
+      _Symbol,
+      PERIOD_CURRENT,
+      MAPeriod,
+      0,
+      MODE_SMA,
+      PRICE_CLOSE
+   );
+
+   if(rsiHandle == INVALID_HANDLE ||
+      maHandle == INVALID_HANDLE)
+   {
+      Print("Erreur initialisation indicateurs");
+      return INIT_FAILED;
+   }
+
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+//| DESINITIALISATION                                                |
+//+------------------------------------------------------------------+
+
+void OnDeinit(const int reason)
+{
+   IndicatorRelease(rsiHandle);
+   IndicatorRelease(maHandle);
+}
+
+//+------------------------------------------------------------------+
+//| DETECTION NOUVELLE BOUGIE                                        |
+//+------------------------------------------------------------------+
+
+bool IsNewBar()
+{
+   datetime currentTime = iTime(
+      _Symbol,
+      PERIOD_CURRENT,
+      0
+   );
+
+   if(currentTime == lastBarTime)
+      return false;
+
+   lastBarTime = currentTime;
+
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| CALCUL DU STOP LOSS ACHAT                                        |
+//+------------------------------------------------------------------+
+
+double CalculateBuySL()
+{
+   double lowest = DBL_MAX;
+
+   for(int i = 1; i <= LookbackLow; i++)
+   {
+      double low = iLow(
+         _Symbol,
+         PERIOD_CURRENT,
+         i
+      );
+
+      if(low < lowest)
+         lowest = low;
+   }
+
+   return NormalizeDouble(
+      lowest,
+      _Digits
+   );
+}
+
+//+------------------------------------------------------------------+
+//| CALCUL DU STOP LOSS VENTE                                        |
+//+------------------------------------------------------------------+
+
+double CalculateSellSL()
+{
+   double highest = 0;
+
+   for(int i = 1; i <= LookbackLow; i++)
+   {
+      double high = iHigh(
+         _Symbol,
+         PERIOD_CURRENT,
+         i
+      );
+
+      if(high > highest)
+         highest = high;
+   }
+
+   return NormalizeDouble(
+      highest,
+      _Digits
+   );
+}
+
+//+------------------------------------------------------------------+
+//| CALCUL AUTOMATIQUE DU LOT                                        |
+//+------------------------------------------------------------------+
+
+double CalculateLot(
+   ENUM_ORDER_TYPE orderType,
+   double entry,
+   double stopLoss
+)
+{
+   double riskMoney =
+      AccountInfoDouble(ACCOUNT_EQUITY)
+      * RiskPercent / 100.0;
+
+   double profit = 0;
+
+   if(!OrderCalcProfit(
+      orderType,
+      _Symbol,
+      1.0,
+      entry,
+      stopLoss,
+      profit
+   ))
+   {
+      Print("Erreur calcul du risque");
+      return 0;
+   }
+
+   double lossPerLot = MathAbs(profit);
+
+   if(lossPerLot <= 0)
+      return 0;
+
+   double lot = riskMoney / lossPerLot;
+
+   double minLot = SymbolInfoDouble(
+      _Symbol,
+      SYMBOL_VOLUME_MIN
+   );
+
+   double maxLot = SymbolInfoDouble(
+      _Symbol,
+      SYMBOL_VOLUME_MAX
+   );
+
+   double step = SymbolInfoDouble(
+      _Symbol,
+      SYMBOL_VOLUME_STEP
+   );
+
+   lot = MathFloor(lot / step) * step;
+
+   if(lot < minLot)
+      return 0;
+
+   lot = MathMin(lot, maxLot);
+
+   int volumeDigits = 0;
+   double temp = step;
+
+   while(temp < 1.0 && volumeDigits < 8)
+   {
+      temp *= 10.0;
+      volumeDigits++;
+   }
+
+   return NormalizeDouble(lot, volumeDigits);
+}
+
+//+------------------------------------------------------------------+
+//| VERIFICATION POSITION EXISTANTE                                  |
+//+------------------------------------------------------------------+
+
+bool HasPosition()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+
+      if(ticket == 0)
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
+         PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+      {
+         return true;
+      }
+   }
+
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| FERMETURE DES POSITIONS                                          |
+//+------------------------------------------------------------------+
+
+void ClosePositions(
+   ENUM_POSITION_TYPE type
+)
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+
+      if(ticket == 0)
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+
+      if(PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+         continue;
+
+      if(PositionGetInteger(POSITION_TYPE) == type)
+      {
+         trade.PositionClose(ticket);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| OUVERTURE ACHAT                                                  |
+//+------------------------------------------------------------------+
+
+void OpenBuy()
+{
+   double ask = SymbolInfoDouble(
+      _Symbol,
+      SYMBOL_ASK
+   );
+
+   double sl = CalculateBuySL();
+
+   double minDistance =
+      SymbolInfoInteger(
+         _Symbol,
+         SYMBOL_TRADE_STOPS_LEVEL
+      ) * _Point;
+
+   if(sl >= ask || ask - sl < minDistance)
+   {
+      Print("Stop Loss achat invalide");
+      return;
+   }
+
+   double lot = CalculateLot(
+      ORDER_TYPE_BUY,
+      ask,
+      sl
+   );
+
+   if(lot <= 0)
+   {
+      Print("Lot insuffisant pour le risque autorisé");
+      return;
+   }
+
+   trade.Buy(
+      lot,
+      _Symbol,
+      0,
+      sl,
+      0,
+      "RSI BUY"
+   );
+}
+
+//+------------------------------------------------------------------+
+//| OUVERTURE VENTE                                                  |
+//+------------------------------------------------------------------+
+
+void OpenSell()
+{
+   double bid = SymbolInfoDouble(
+      _Symbol,
+      SYMBOL_BID
+   );
+
+   double sl = CalculateSellSL();
+
+   double minDistance =
+      SymbolInfoInteger(
+         _Symbol,
+         SYMBOL_TRADE_STOPS_LEVEL
+      ) * _Point;
+
+   if(sl <= bid || sl - bid < minDistance)
+   {
+      Print("Stop Loss vente invalide");
+      return;
+   }
+
+   double lot = CalculateLot(
+      ORDER_TYPE_SELL,
+      bid,
+      sl
+   );
+
+   if(lot <= 0)
+   {
+      Print("Lot insuffisant pour le risque autorisé");
+      return;
+   }
+
+   trade.Sell(
+      lot,
+      _Symbol,
+      0,
+      sl,
+      0,
+      "RSI SELL"
+   );
+}
+
+//+------------------------------------------------------------------+
+//| LOGIQUE PRINCIPALE                                               |
+//+------------------------------------------------------------------+
+
+void OnTick()
+{
+   if(!IsNewBar())
+      return;
+
+   double rsi[3];
+   double ma[3];
+
+   ArraySetAsSeries(rsi, true);
+   ArraySetAsSeries(ma, true);
+
+   if(CopyBuffer(rsiHandle, 0, 0, 3, rsi) < 3)
+      return;
+
+   if(CopyBuffer(maHandle, 0, 0, 3, ma) < 3)
+      return;
+
+   double closePrice = iClose(
+      _Symbol,
+      PERIOD_CURRENT,
+      1
+   );
+
+   bool buySignal =
+      rsi[2] >= RSIEntry &&
+      rsi[1] < RSIEntry;
+
+   bool sellSignal =
+      rsi[2] <= RSISell &&
+      rsi[1] > RSISell;
+
+   bool exitSignal =
+      rsi[2] <= RSIExit &&
+      rsi[1] > RSIExit;
+
+   //================ MODE NAIF =================
+
+   if(ModeNaif)
+   {
+      if(buySignal)
+      {
+         ClosePositions(POSITION_TYPE_SELL);
+
+         if(!HasPosition())
+            OpenBuy();
+      }
+
+      else if(sellSignal)
+      {
+         ClosePositions(POSITION_TYPE_BUY);
+
+         if(!HasPosition())
+            OpenSell();
+      }
+
+      return;
+   }
+
+   //================ MODE PRINCIPAL ============
+
+   if(HasPosition())
+   {
+      if(exitSignal)
+      {
+         ClosePositions(POSITION_TYPE_BUY);
+      }
+
+      return;
+   }
+
+   if(buySignal && closePrice > ma[1])
+   {
+      OpenBuy();
+   }
+}
+
+//+------------------------------------------------------------------+
